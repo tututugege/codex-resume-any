@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+DB_PATH="$CODEX_HOME_DIR/state_5.sqlite"
+LIMIT="${CODEX_RESUME_ANY_LIMIT:-300}"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  codex-resume-any [--all] [--provider PROVIDER] [--cwd CWD] [--limit N] [--print]
+
+Select any local Codex session across providers, then run `codex resume <id>`.
+
+Options:
+  --all                 Include archived sessions.
+  --provider PROVIDER   Filter by model_provider.
+  --cwd CWD             Filter by exact cwd.
+  --limit N             Number of recent sessions to show. Default: 300.
+  --print               Print selected session id instead of running Codex.
+  -h, --help            Show this help.
+
+Environment:
+  CODEX_HOME            Codex home directory. Default: ~/.codex.
+  CODEX_RESUME_ANY_LIMIT
+                        Default result limit if --limit is not provided.
+USAGE
+}
+
+include_archived=0
+provider_filter=""
+cwd_filter=""
+print_only=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --all)
+      include_archived=1
+      shift
+      ;;
+    --provider)
+      provider_filter="${2:-}"
+      [[ -n "$provider_filter" ]] || { echo "missing value for --provider" >&2; exit 2; }
+      shift 2
+      ;;
+    --cwd)
+      cwd_filter="${2:-}"
+      [[ -n "$cwd_filter" ]] || { echo "missing value for --cwd" >&2; exit 2; }
+      shift 2
+      ;;
+    --limit)
+      LIMIT="${2:-}"
+      [[ "$LIMIT" =~ ^[0-9]+$ ]] || { echo "--limit must be an integer" >&2; exit 2; }
+      shift 2
+      ;;
+    --print)
+      print_only=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+for dep in sqlite3 fzf codex; do
+  if ! command -v "$dep" >/dev/null 2>&1; then
+    echo "required command not found: $dep" >&2
+    exit 1
+  fi
+done
+
+if [[ ! -r "$DB_PATH" ]]; then
+  echo "Codex state database not found or not readable: $DB_PATH" >&2
+  exit 1
+fi
+
+sql_escape() {
+  printf "%s" "$1" | sed "s/'/''/g"
+}
+
+where="1=1"
+if [[ "$include_archived" -eq 0 ]]; then
+  where="$where and archived = 0"
+fi
+if [[ -n "$provider_filter" ]]; then
+  where="$where and model_provider = '$(sql_escape "$provider_filter")'"
+fi
+if [[ -n "$cwd_filter" ]]; then
+  where="$where and cwd = '$(sql_escape "$cwd_filter")'"
+fi
+
+query="
+select
+  id || char(9) ||
+  model_provider || char(9) ||
+  datetime(updated_at, 'unixepoch', 'localtime') || char(9) ||
+  replace(cwd, char(9), ' ') || char(9) ||
+  replace(replace(coalesce(title, first_user_message, ''), char(10), ' '), char(9), ' ')
+from threads
+where $where
+order by updated_at desc, id desc
+limit $LIMIT;
+"
+
+selected="$(
+  sqlite3 -readonly -noheader "$DB_PATH" "$query" |
+    fzf \
+      --ansi \
+      --delimiter=$'\t' \
+      --with-nth=2,3,4,5 \
+      --nth=2,3,4,5 \
+      --header=$'provider\tupdated\tcwd\ttitle' \
+      --prompt='codex resume> ' \
+      --height=90% \
+      --layout=reverse \
+      --border
+)"
+
+[[ -n "$selected" ]] || exit 130
+
+session_id="${selected%%$'\t'*}"
+if [[ "$print_only" -eq 1 ]]; then
+  printf '%s\n' "$session_id"
+else
+  exec codex resume "$session_id"
+fi

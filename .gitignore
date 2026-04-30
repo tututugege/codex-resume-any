@@ -1,0 +1,18 @@
+.DS_Store
+*.swp
+*.swo
+
+# Local Codex data must never be committed.
+.codex/
+state_*.sqlite*
+logs_*.sqlite*
+history.jsonl
+session_index.jsonl
+sessions/
+archived_sessions/
+
+# Local secrets and env files.
+.env
+.env.*
+*.key
+*.pem
