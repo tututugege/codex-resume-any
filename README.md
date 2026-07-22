@@ -12,6 +12,7 @@
 - 默认只显示未归档会话，也可以用 `--all` 显示归档会话。
 - 选中后自动运行 `codex resume <session_id>`。
 - 可用 `--print` 只输出 session id，方便和其他脚本组合。
+- 兼容旧 provider 历史：若历史 provider 已不在当前配置中，会自动改用当前 provider 继续会话，并在同目录保留原 JSONL 的备份。
 
 ## 依赖
 
@@ -21,6 +22,8 @@
 - `sqlite3`
 - `fzf`
 - `bash`
+
+恢复历史 provider 已失效的会话时，额外需要 `jq`（用于更新会话元数据）。
 
 Ubuntu / Debian / WSL 中可安装常见依赖：
 
@@ -139,6 +142,7 @@ Codex 本地会话索引通常存放在 `CODEX_HOME/state_5.sqlite`。其中 `th
 - 依赖 Codex 当前使用的本地数据库结构。如果未来 Codex 改变 `state_5.sqlite` schema，脚本可能需要更新。
 - 它只能恢复本地已经存在且被 Codex 索引过的会话。
 - 如果某个会话的 JSONL 文件已经被删除，即使索引里还有记录，Codex resume 也可能失败。
+- 当旧会话的 provider 已不在当前配置中，工具会将该会话的 provider 元数据永久切换为当前 provider；原 JSONL 会以 `.provider-<旧provider>-backup.jsonl` 保留在同目录。后续新消息会正常写入原会话文件。
 
 ## 许可证
 

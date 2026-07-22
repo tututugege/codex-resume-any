@@ -129,5 +129,71 @@ session_id="${selected%%$'\t'*}"
 if [[ "$print_only" -eq 1 ]]; then
   printf '%s\n' "$session_id"
 else
+  session_provider="$(sqlite3 -readonly -noheader "$DB_PATH" \
+    "select model_provider from threads where id = '$(sql_escape "$session_id")' limit 1;")"
+
+  # Codex 0.144+ validates the provider recorded in session_meta during
+  # bootstrap. A history from a provider no longer configured locally cannot
+  # be resumed as-is. Continue it with the provider currently selected in
+  # config.toml instead, rather than asking the user to select the old source.
+  has_provider=0
+  if [[ -r "$CODEX_HOME_DIR/config.toml" ]]; then
+    if awk -v provider="$session_provider" \
+      '$0 == "[model_providers." provider "]" { found = 1 } END { exit !found }' \
+      "$CODEX_HOME_DIR/config.toml"; then
+      has_provider=1
+    fi
+  fi
+
+  if [[ "$has_provider" -eq 1 ]]; then
+    exec codex resume "$session_id"
+  fi
+
+  for dep in jq mktemp dirname basename cp mv; do
+    if ! command -v "$dep" >/dev/null 2>&1; then
+      echo "required command not found for provider migration: $dep" >&2
+      exit 1
+    fi
+  done
+
+  # The built-in provider is `openai` when config.toml has no explicit
+  # model_provider. An explicit setting is the user's current provider.
+  current_provider="openai"
+  if [[ -r "$CODEX_HOME_DIR/config.toml" ]]; then
+    configured_provider="$(sed -nE 's/^[[:space:]]*model_provider[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$CODEX_HOME_DIR/config.toml" | head -n 1)"
+    [[ -n "$configured_provider" ]] && current_provider="$configured_provider"
+  fi
+
+  rollout_path="$(sqlite3 -readonly -noheader "$DB_PATH" \
+    "select rollout_path from threads where id = '$(sql_escape "$session_id")' limit 1;")"
+  [[ -n "$rollout_path" && -r "$rollout_path" ]] || {
+    echo "Cannot locate the rollout file for session $session_id." >&2
+    exit 1
+  }
+
+  # Keep an untouched copy before permanently changing only the provider
+  # metadata. New turns will then remain in this same session under the
+  # current provider instead of being lost when the process exits.
+  backup_path="$rollout_path.provider-$session_provider-backup.jsonl"
+  [[ -e "$backup_path" ]] || cp -p -- "$rollout_path" "$backup_path"
+  rollout_dir="$(dirname "$rollout_path")"
+  rollout_base="$(basename "$rollout_path")"
+  rewritten_path="$(mktemp "$rollout_dir/.${rollout_base}.cra.XXXXXX")"
+  if ! jq -c --arg provider "$current_provider" '
+    if .type == "session_meta" then
+      .payload.model_provider = $provider
+    elif .type == "event_msg" and .payload.type == "thread_settings_applied" then
+      .payload.thread_settings.model_provider_id = $provider
+    else
+      .
+    end
+  ' "$rollout_path" > "$rewritten_path"; then
+    rm -f -- "$rewritten_path"
+    echo "Failed to rewrite provider metadata in $rollout_path." >&2
+    exit 1
+  fi
+  mv -- "$rewritten_path" "$rollout_path"
+  sqlite3 "$DB_PATH" "update threads set model_provider = '$(sql_escape "$current_provider")' where id = '$(sql_escape "$session_id")';"
+  echo "Resuming with current provider '$current_provider' (original '$session_provider' metadata backed up to $(basename "$backup_path"))." >&2
   exec codex resume "$session_id"
 fi
